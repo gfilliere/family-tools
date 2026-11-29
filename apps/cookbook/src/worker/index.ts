@@ -4,6 +4,7 @@ import { matcher } from "@family-tools/pantry";
 import { importRecipe, resolveIngredientIdentities } from "./importer";
 import { normaliseIngredientName } from "./normalise";
 import { recipeInputSchema, type RecipeInput } from "./schema";
+import { downloadInstagramThumbnail, instagramImageUrl, instagramPostUrl, refreshInstagramThumbnail, type Thumbnail } from "./thumbnails";
 
 interface RecipeRow {
   id: number;
@@ -15,6 +16,7 @@ interface RecipeRow {
   rating: number | null;
   source_url: string | null;
   image_url: string | null;
+  thumbnail_version: string | null;
   notes: string | null;
   last_cooked_at: string | null;
   created_at: string;
@@ -51,6 +53,10 @@ function apiRecipe(row: RecipeRow) {
     rating: row.rating,
     sourceUrl: row.source_url,
     imageUrl: row.image_url,
+    storedImageUrl: row.thumbnail_version ? thumbnailUrl(row.id, row.thumbnail_version) : null,
+    canRefreshThumbnail: !row.thumbnail_version &&
+      Boolean(instagramPostUrl(row.source_url)) &&
+      (!row.image_url || Boolean(instagramImageUrl(row.image_url))),
     notes: row.notes,
     lastCookedAt: row.last_cooked_at,
     createdAt: row.created_at,
@@ -120,7 +126,10 @@ async function foreignKeys(db: D1Database): Promise<void> {
 }
 
 async function fullRecipe(db: D1Database, id: number) {
-  const row = await db.prepare("SELECT * FROM recipes WHERE id = ?1").bind(id).first<RecipeRow>();
+  const row = await db.prepare(
+    `SELECT r.*, t.version AS thumbnail_version FROM recipes r
+     LEFT JOIN recipe_thumbnails t ON t.recipe_id = r.id WHERE r.id = ?1`,
+  ).bind(id).first<RecipeRow>();
   if (!row) return null;
   const [ingredients, tags] = await Promise.all([
     db.prepare("SELECT * FROM ingredients WHERE recipe_id = ?1 ORDER BY position").bind(id).all<IngredientRow>(),
@@ -129,8 +138,8 @@ async function fullRecipe(db: D1Database, id: number) {
   return { ...apiRecipe(row), ingredients: ingredients.results.map(apiIngredient), tags: tags.results.map((tag) => tag.tag) };
 }
 
-async function replaceChildren(db: D1Database, id: number, recipe: RecipeInput): Promise<void> {
-  const statements = [
+function replaceChildrenStatements(db: D1Database, id: number, recipe: RecipeInput): D1PreparedStatement[] {
+  return [
     db.prepare("DELETE FROM ingredients WHERE recipe_id = ?1").bind(id),
     db.prepare("DELETE FROM tags WHERE recipe_id = ?1").bind(id),
     ...recipe.ingredients.map((ingredient, index) => db.prepare(
@@ -144,7 +153,18 @@ async function replaceChildren(db: D1Database, id: number, recipe: RecipeInput):
       "INSERT INTO tags(recipe_id, tag) VALUES (?1, ?2)",
     ).bind(id, tag)),
   ];
-  await db.batch(statements);
+}
+
+function thumbnailUrl(id: number, version: string): string {
+  return `/cookbook/api/recipes/${id}/thumbnail/${version}`;
+}
+
+function storeThumbnail(db: D1Database, id: number, thumbnail: Thumbnail): D1PreparedStatement {
+  return db.prepare(
+    `INSERT INTO recipe_thumbnails(recipe_id, version, content_type, image) VALUES (?1, ?2, ?3, ?4)
+     ON CONFLICT(recipe_id) DO UPDATE SET
+       version=excluded.version, content_type=excluded.content_type, image=excluded.image`,
+  ).bind(id, crypto.randomUUID(), thumbnail.contentType, thumbnail.image);
 }
 
 async function resolveRecipeIdentities(env: Env, recipe: RecipeInput): Promise<RecipeInput> {
@@ -173,7 +193,8 @@ app.get("/api/recipes", async (c) => {
   const sort = c.req.query("sort");
   const order = sort === "title" ? "r.title COLLATE NOCASE" : sort === "newest" ? "r.created_at DESC" : "r.last_cooked_at IS NOT NULL, r.last_cooked_at ASC, r.title COLLATE NOCASE";
   let statement = c.env.COOKBOOK.prepare(
-    `SELECT r.*, (SELECT COUNT(*) FROM ingredients i WHERE i.recipe_id = r.id) ingredient_count,
+    `SELECT r.*, (SELECT version FROM recipe_thumbnails WHERE recipe_id = r.id) thumbnail_version,
+       (SELECT COUNT(*) FROM ingredients i WHERE i.recipe_id = r.id) ingredient_count,
        (SELECT group_concat(tag, ', ') FROM tags t WHERE t.recipe_id = r.id) tag_list
      FROM recipes r ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY ${order}`,
   );
@@ -189,11 +210,59 @@ app.get("/api/recipes/:id", async (c) => {
   return recipe ? c.json({ recipe }) : c.json({ error: "Recipe not found." }, 404);
 });
 
+app.get("/api/recipes/:id/thumbnail/:version", async (c) => {
+  const id = Number(c.req.param("id"));
+  if (!Number.isSafeInteger(id) || id < 1) return c.notFound();
+  const thumbnail = await c.env.COOKBOOK.prepare(
+    "SELECT image, content_type FROM recipe_thumbnails WHERE recipe_id = ?1 AND version = ?2",
+  ).bind(id, c.req.param("version")).first<{ image: number[] | Uint8Array | ArrayBuffer; content_type: string }>();
+  if (!thumbnail) return c.notFound();
+  const bytes = thumbnail.image instanceof ArrayBuffer
+    ? new Uint8Array(thumbnail.image)
+    : Uint8Array.from(thumbnail.image);
+  return new Response(bytes, {
+    headers: {
+      "Content-Type": thumbnail.content_type,
+      "Cache-Control": "private, max-age=31536000, immutable",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+});
+
+app.post("/api/recipes/:id/thumbnail", async (c) => {
+  const id = Number(c.req.param("id"));
+  if (!Number.isSafeInteger(id) || id < 1) return c.json({ error: "Invalid recipe id." }, 400);
+  const db = c.env.COOKBOOK;
+  const row = await db.prepare(
+    `SELECT r.source_url, r.image_url, t.version FROM recipes r
+     LEFT JOIN recipe_thumbnails t ON t.recipe_id = r.id WHERE r.id = ?1`,
+  ).bind(id).first<{ source_url: string | null; image_url: string | null; version: string | null }>();
+  if (!row) return c.json({ error: "Recipe not found." }, 404);
+  if (row.version) return c.json({ storedImageUrl: thumbnailUrl(id, row.version) });
+  const post = instagramPostUrl(row.source_url);
+  if (!post) return c.json({ error: "This recipe needs an Instagram post link." }, 422);
+  const thumbnail = await refreshInstagramThumbnail(post) ?? await downloadInstagramThumbnail(row.image_url);
+  if (!thumbnail) return c.json({ error: "Instagram didn’t provide a usable image. You can set a replacement Image URL in Edit recipe." }, 422);
+  const version = crypto.randomUUID();
+  const saved = await db.prepare(
+    `INSERT INTO recipe_thumbnails(recipe_id, version, content_type, image)
+     SELECT id, ?2, ?3, ?4 FROM recipes WHERE id = ?1 AND source_url IS ?5 AND image_url IS ?6
+     ON CONFLICT(recipe_id) DO NOTHING`,
+  ).bind(id, version, thumbnail.contentType, thumbnail.image, row.source_url, row.image_url).run();
+  if (!saved.meta.changes) return c.json({ error: "The recipe or thumbnail changed. Reload the recipe and try again." }, 409);
+  return c.json({ storedImageUrl: thumbnailUrl(id, version) });
+});
+
 app.post("/api/recipes", async (c) => {
   const parsed = await parseRecipeBody(c.req.raw);
   if (!parsed.data) return c.json({ error: parsed.error }, 400);
   await foreignKeys(c.env.COOKBOOK);
   const recipe = await resolveRecipeIdentities(c.env, parsed.data);
+  const instagramPost = !recipe.imageUrl || instagramImageUrl(recipe.imageUrl)
+    ? instagramPostUrl(recipe.sourceUrl)
+    : null;
+  const thumbnail = await downloadInstagramThumbnail(recipe.imageUrl) ??
+    (instagramPost ? await refreshInstagramThumbnail(instagramPost) : null);
   const created = await c.env.COOKBOOK.prepare(
     `INSERT INTO recipes(title, instructions_md, cook_minutes, servings, difficulty, rating, source_url, image_url, notes, created_by)
      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`,
@@ -203,7 +272,9 @@ app.post("/api/recipes", async (c) => {
     recipe.notes ?? null, userEmail(c.req.raw),
   ).run();
   const id = Number(created.meta.last_row_id);
-  try { await replaceChildren(c.env.COOKBOOK, id, recipe); }
+  const statements = replaceChildrenStatements(c.env.COOKBOOK, id, recipe);
+  if (thumbnail) statements.push(storeThumbnail(c.env.COOKBOOK, id, thumbnail));
+  try { await c.env.COOKBOOK.batch(statements); }
   catch (error) {
     await c.env.COOKBOOK.prepare("DELETE FROM recipes WHERE id = ?1").bind(id).run();
     throw error;
@@ -220,15 +291,38 @@ app.patch("/api/recipes/:id", async (c) => {
   if (!parsed.data) return c.json({ error: parsed.error }, 400);
   await foreignKeys(c.env.COOKBOOK);
   const recipe = await resolveRecipeIdentities(c.env, parsed.data);
-  await c.env.COOKBOOK.prepare(
+  const db = c.env.COOKBOOK;
+  const imageUrl = recipe.imageUrl ?? null;
+  const sourceUrl = recipe.sourceUrl ?? null;
+  const imageChanged = imageUrl !== existing.imageUrl;
+  const nextInstagramPost = instagramPostUrl(sourceUrl);
+  const existingInstagramPost = instagramPostUrl(existing.sourceUrl);
+  const sameInstagramPost = Boolean(nextInstagramPost && nextInstagramPost.href === existingInstagramPost?.href);
+  const sourceChangedToDifferentPost = sourceUrl !== existing.sourceUrl && !sameInstagramPost;
+  const eligibleInstagramPost = !imageUrl || instagramImageUrl(imageUrl) ? nextInstagramPost : null;
+  const shouldReplaceThumbnail = imageChanged || (sourceChangedToDifferentPost && Boolean(eligibleInstagramPost));
+  let thumbnail: Thumbnail | null = null;
+  if (imageChanged) {
+    thumbnail = await downloadInstagramThumbnail(imageUrl) ??
+      (instagramImageUrl(imageUrl) && eligibleInstagramPost ? await refreshInstagramThumbnail(eligibleInstagramPost) : null);
+  } else if (sourceChangedToDifferentPost && eligibleInstagramPost) {
+    thumbnail = await refreshInstagramThumbnail(eligibleInstagramPost);
+  }
+  const updateRecipe = db.prepare(
     `UPDATE recipes SET title=?1, instructions_md=?2, cook_minutes=?3, servings=?4, difficulty=?5,
        rating=?6, source_url=?7, image_url=?8, notes=?9 WHERE id=?10`,
   ).bind(
     recipe.title, recipe.instructionsMd ?? null, recipe.cookMinutes ?? null, recipe.servings ?? null,
-    recipe.difficulty ?? null, recipe.rating ?? null, recipe.sourceUrl ?? null, recipe.imageUrl ?? null,
+    recipe.difficulty ?? null, recipe.rating ?? null, sourceUrl, imageUrl,
     recipe.notes ?? null, id,
-  ).run();
-  await replaceChildren(c.env.COOKBOOK, id, recipe);
+  );
+  const statements: D1PreparedStatement[] = [];
+  if (shouldReplaceThumbnail) {
+    statements.push(db.prepare("DELETE FROM recipe_thumbnails WHERE recipe_id = ?1").bind(id));
+  }
+  statements.push(updateRecipe, ...replaceChildrenStatements(db, id, recipe));
+  if (thumbnail) statements.push(storeThumbnail(db, id, thumbnail));
+  await db.batch(statements);
   return c.json({ recipe: await fullRecipe(c.env.COOKBOOK, id) });
 });
 

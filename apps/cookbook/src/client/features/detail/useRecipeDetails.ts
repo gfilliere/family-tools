@@ -4,10 +4,11 @@ import {
   deleteRecipe,
   getRecipe,
   markRecipeCooked,
+  refreshRecipeThumbnail,
 } from "../../api/recipes";
 import type { Recipe } from "../../domain/recipe";
 
-type DetailAction = "cooked" | "list" | "delete" | null;
+type DetailAction = "cooked" | "list" | "delete" | "thumbnail" | null;
 
 interface RecipeDetails {
   recipe: Recipe | null;
@@ -16,6 +17,7 @@ interface RecipeDetails {
   markCooked: () => Promise<void>;
   addToList: () => Promise<number | null>;
   remove: () => Promise<boolean>;
+  refreshThumbnail: () => Promise<boolean>;
 }
 
 export function useRecipeDetails(
@@ -80,5 +82,21 @@ export function useRecipeDetails(
     }
   }, [onError, recipeId]);
 
-  return { recipe, loading, action, markCooked, addToList, remove };
+  const refreshThumbnail = useCallback(async () => {
+    setAction("thumbnail");
+    try {
+      const storedImageUrl = await refreshRecipeThumbnail(recipeId);
+      setRecipe((current) =>
+        current?.id === recipeId ? { ...current, storedImageUrl, canRefreshThumbnail: false } : current,
+      );
+      return true;
+    } catch (reason) {
+      onError(reason);
+      return false;
+    } finally {
+      setAction(null);
+    }
+  }, [onError, recipeId]);
+
+  return { recipe, loading, action, markCooked, addToList, remove, refreshThumbnail };
 }

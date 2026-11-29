@@ -1,5 +1,6 @@
 import { Markdown } from "../../components/Markdown";
 import type { Message } from "../../components/Notice";
+import { RecipeImage } from "../../components/RecipeImage";
 import { Stars } from "../../components/Stars";
 import { recipeToDraft, type RecipeDraft } from "../../domain/recipe";
 import { IngredientList } from "./IngredientList";
@@ -28,6 +29,7 @@ export function RecipeDetailPage({
   if (details.loading && !recipe) return <p class="empty">Loading recipe…</p>;
   if (!recipe) return <p class="empty">Recipe not found.</p>;
   const recipeTitle = recipe.title;
+  const imageUrl = recipe.storedImageUrl ?? recipe.imageUrl;
 
   async function handleCooked() {
     try {
@@ -53,10 +55,16 @@ export function RecipeDetailPage({
     if (await details.remove()) onDeleted();
   }
 
+  async function handleRefreshThumbnail() {
+    if (await details.refreshThumbnail()) {
+      onMessage({ kind: "notice", text: "Instagram thumbnail saved." });
+    }
+  }
+
   return (
     <article class="detail">
       <button class="back" onClick={onBack}>← Cookbook</button>
-      {recipe.imageUrl && <img class="recipe-image" src={recipe.imageUrl} alt="" />}
+      <RecipeImage key={imageUrl} className="recipe-image" src={imageUrl} />
       <header>
         <p class="eyebrow">{recipe.tags.join(" · ") || "Recipe"}</p>
         <h1>{recipe.title}</h1>
@@ -107,6 +115,11 @@ export function RecipeDetailPage({
       )}
       <div class="minor-actions">
         <button onClick={() => onEdit(recipeToDraft(recipe))}>Edit</button>
+        {recipe.canRefreshThumbnail && (
+          <button disabled={details.action !== null} onClick={() => void handleRefreshThumbnail()}>
+            {details.action === "thumbnail" ? "Refreshing…" : "Refresh Instagram thumbnail"}
+          </button>
+        )}
         <button
           class="danger"
           disabled={details.action !== null}
