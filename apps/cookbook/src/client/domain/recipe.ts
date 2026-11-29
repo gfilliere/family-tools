@@ -17,6 +17,7 @@ export interface RecipeSummary {
   cookMinutes: number | null;
   rating: number | null;
   imageUrl?: string | null;
+  storedImageUrl?: string | null;
   lastCookedAt: string | null;
   ingredientCount: number;
   tags: string[];
@@ -32,6 +33,8 @@ export interface Recipe {
   rating: number | null;
   sourceUrl: string | null;
   imageUrl: string | null;
+  storedImageUrl: string | null;
+  canRefreshThumbnail: boolean;
   notes: string | null;
   lastCookedAt: string | null;
   createdAt?: string;

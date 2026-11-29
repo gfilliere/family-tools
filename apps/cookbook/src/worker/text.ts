@@ -21,7 +21,7 @@ function character(codePoint: number, original: string): string {
   return String.fromCodePoint(codePoint);
 }
 
-function decodeHtmlEntities(value: string): string {
+export function decodeHtmlEntities(value: string): string {
   return value.replace(
     /&(?:#x([\da-f]+)|#(\d+)|(\d+)|([a-z][\da-z]+));/gi,
     (original, hexadecimal: string | undefined, decimal: string | undefined, malformedDecimal: string | undefined, named: string | undefined) => {

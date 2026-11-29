@@ -34,6 +34,14 @@ export async function getRecipe(id: number): Promise<Recipe> {
   return body.recipe;
 }
 
+export async function refreshRecipeThumbnail(id: number): Promise<string> {
+  const body = await requestJson<{ storedImageUrl: string }>(
+    `${API_BASE}/recipes/${id}/thumbnail`,
+    { method: "POST" },
+  );
+  return body.storedImageUrl;
+}
+
 export async function saveRecipe(
   id: number | undefined,
   payload: RecipePayload,

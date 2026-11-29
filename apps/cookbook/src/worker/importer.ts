@@ -8,6 +8,7 @@ import {
 import { matcher } from "@family-tools/pantry";
 import { normaliseIngredientName, normaliseInstructions, parseAndNormaliseIngredient } from "./normalise";
 import { sanitiseRecipeTitle } from "./text";
+import { instagramMetaImage, instagramPostUrl } from "./thumbnails";
 
 const MAX_DOCUMENT_BYTES = 3_000_000;
 const MAX_AI_OUTPUT_TOKENS = 4_096;
@@ -376,14 +377,19 @@ export async function importRecipe(env: Env, input: { url?: string; text?: strin
 
   const response = await fetch(url, { headers: { "user-agent": "Sous-Chef Recipe Importer/1.0", accept: "text/html" }, redirect: "follow" });
   const html = await readLimited(response);
+  const instagramPost = instagramPostUrl(response.url || url.href) ?? instagramPostUrl(url.href);
+  const sourceUrl = instagramPost?.href ?? url.href;
+  const instagramImage = instagramPost ? await instagramMetaImage(html).catch(() => null) : null;
+  const withInstagramImage = (draft: RecipeInput & { importTier: string }) =>
+    instagramImage ? { ...draft, imageUrl: instagramImage } : draft;
   const jsonLd = recipeFromJsonLd(html);
   if (jsonLd) {
-    const draft = await fromJsonLd(env, jsonLd, url.href);
-    if (draft) return draft;
+    const draft = await fromJsonLd(env, jsonLd, sourceUrl);
+    if (draft) return withInstagramImage(draft);
   }
 
   const markdown = await markdownFromHtml(env, html);
-  if (markdown.length >= 80) return extractWithAi(env, markdown, url.href, "ai");
+  if (markdown.length >= 80) return withInstagramImage(await extractWithAi(env, markdown, sourceUrl, "ai"));
 
   const browserResponse = await env.BROWSER.quickAction("markdown", {
     url: url.href,
@@ -393,5 +399,5 @@ export async function importRecipe(env: Env, input: { url?: string; text?: strin
   const browserResult: unknown = await browserResponse.json();
   const browserMarkdown = isObject(browserResult) && typeof browserResult.result === "string" ? browserResult.result.trim() : "";
   if (browserMarkdown.length < 80) throw new Error("No usable recipe text was found. Paste the recipe text instead.");
-  return extractWithAi(env, browserMarkdown, url.href, "browser");
+  return withInstagramImage(await extractWithAi(env, browserMarkdown, sourceUrl, "browser"));
 }
